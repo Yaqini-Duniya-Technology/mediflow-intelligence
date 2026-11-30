@@ -48,6 +48,9 @@ function LoginScreen() {
         const { data, error } = await supabase.auth.signUp({
           email: cleanEmail,
           password,
+          options: {
+            emailRedirectTo: window.location.origin,
+          },
         });
 
         if (error) throw error;
@@ -66,6 +69,9 @@ function LoginScreen() {
         const { error } = await supabase.auth.signInWithPassword({
           email: cleanEmail,
           password,
+          options: {
+            emailRedirectTo: window.location.origin,
+          },
         });
 
         if (error) throw error;
@@ -279,3 +285,4 @@ export function AuthProvider({ children }) {
     </AuthContext.Provider>
   );
 }
+
