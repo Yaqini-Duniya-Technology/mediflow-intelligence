@@ -1,5 +1,4 @@
-﻿
-import Dexie from "dexie";
+﻿import Dexie from "dexie";
 
 export const db = new Dexie("MediFlowDB");
 
@@ -77,52 +76,76 @@ export async function getDeviceId() {
 }
 
 export async function seedInventory() {
-  const count = await db.inventory.count();
-
-  if (count > 0) return;
-
-  const firstFacility = await db.facilities.orderBy("id").first();
-
-  await db.inventory.bulkAdd([
+  const demoItems = [
     {
       name: "Paracetamol 500mg",
       category: "Medication",
       quantity: 120,
       minimum: 200,
-      facilityId: firstFacility?.id ?? 1,
-      updatedAt: new Date(),
     },
     {
       name: "Surgical Gloves",
       category: "PPE",
       quantity: 850,
       minimum: 500,
-      facilityId: firstFacility?.id ?? 1,
-      updatedAt: new Date(),
     },
     {
       name: "Amoxicillin 250mg",
       category: "Medication",
       quantity: 45,
       minimum: 150,
-      facilityId: firstFacility?.id ?? 1,
-      updatedAt: new Date(),
     },
     {
       name: "Syringes 5ml",
       category: "Medical Equipment",
       quantity: 320,
       minimum: 300,
-      facilityId: firstFacility?.id ?? 1,
-      updatedAt: new Date(),
     },
     {
       name: "Malaria Rapid Test Kits",
       category: "Diagnostics",
       quantity: 78,
       minimum: 100,
-      facilityId: firstFacility?.id ?? 1,
-      updatedAt: new Date(),
     },
-  ]);
+  ];
+
+  const existingItems = await db.inventory.toArray();
+
+  // Mark previously seeded demo records so the sync engine can exclude them.
+  for (const demo of demoItems) {
+    const existing = existingItems.find(
+      item =>
+        item.name === demo.name &&
+        item.category === demo.category
+    );
+
+    if (existing && existing.isDemo !== true) {
+      await db.inventory.update(existing.id, {
+        isDemo: true,
+      });
+    }
+  }
+
+  // Never reseed over existing inventory.
+  if (existingItems.length > 0) return;
+
+  const firstFacility = await db.facilities.orderBy("id").first();
+
+  if (!firstFacility) {
+    throw new Error(
+      "Cannot seed demo inventory: no local facility exists."
+    );
+  }
+
+  const now = new Date();
+
+  await db.inventory.bulkAdd(
+    demoItems.map(item => ({
+      ...item,
+      facilityId: firstFacility.id,
+      expiryDate: null,
+      updatedAt: now,
+      isDemo: true,
+    }))
+  );
 }

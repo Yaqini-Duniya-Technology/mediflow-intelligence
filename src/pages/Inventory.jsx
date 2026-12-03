@@ -12,8 +12,8 @@ import {
 } from "lucide-react";
 import { db, seedInventory } from "../offline/database";
 
-seedInventory().catch(console.error);
-
+// Initialize facilities before inventory.
+// This ensures inventory records receive valid local facility IDs.
 async function seedFacilities() {
   const count = await db.facilities.count();
 
@@ -38,11 +38,19 @@ async function seedFacilities() {
   }
 }
 
-seedFacilities().catch(console.error);
+async function initializeInventory() {
+  await seedFacilities();
+  await seedInventory();
+}
+
+initializeInventory().catch((error) => {
+  console.error("Inventory initialization failed:", error);
+});
 
 function getStatus(item) {
   if (item.quantity <= item.minimum * 0.5) return "Critical";
   if (item.quantity <= item.minimum) return "Low Stock";
+
   return "Healthy";
 }
 
@@ -77,8 +85,15 @@ function formatExpiryDate(date) {
 }
 
 export default function Inventory() {
-  const items = useLiveQuery(() => db.inventory.toArray(), []) || [];
-  const facilities = useLiveQuery(() => db.facilities.toArray(), []) || [];
+  const items = useLiveQuery(
+    () => db.inventory.toArray(),
+    []
+  ) || [];
+
+  const facilities = useLiveQuery(
+    () => db.facilities.toArray(),
+    []
+  ) || [];
 
   const [search, setSearch] = useState("");
   const [showForm, setShowForm] = useState(false);
@@ -92,11 +107,14 @@ export default function Inventory() {
     expiryDate: "",
   });
 
-  const filteredItems = items.filter(
-    (item) =>
-      item.name.toLowerCase().includes(search.toLowerCase()) ||
-      item.category.toLowerCase().includes(search.toLowerCase())
-  );
+  const filteredItems = items.filter((item) => {
+    const searchTerm = search.toLowerCase();
+
+    return (
+      (item.name || "").toLowerCase().includes(searchTerm) ||
+      (item.category || "").toLowerCase().includes(searchTerm)
+    );
+  });
 
   const totalUnits = items.reduce(
     (sum, item) => sum + Number(item.quantity || 0),
@@ -109,6 +127,7 @@ export default function Inventory() {
 
   const expiryAttention = items.filter((item) => {
     const status = getExpiryStatus(item);
+
     return status === "Expired" || status === "Expiring soon";
   }).length;
 
@@ -117,52 +136,142 @@ export default function Inventory() {
 
     const quantity = Number(form.quantity);
     const minimum = Number(form.minimum);
+    const facilityId = Number(form.facilityId);
 
     if (
       !form.name.trim() ||
-      !form.facilityId ||
+      !Number.isFinite(quantity) ||
+      !Number.isFinite(minimum) ||
       quantity < 0 ||
-      minimum < 0
+      minimum < 0 ||
+      !Number.isInteger(facilityId) ||
+      facilityId <= 0
     ) {
       return;
     }
 
-    await db.transaction(
-      "rw",
-      db.inventory,
-      db.stockMovements,
-      db.syncQueue,
-      async () => {
-        const now = new Date();
+    const selectedFacility = facilities.find(
+      (facility) => facility.id === facilityId
+    );
 
-        const itemId = await db.inventory.add({
-          name: form.name.trim(),
-          facilityId: Number(form.facilityId),
-          category: form.category,
-          quantity,
-          minimum,
-          expiryDate: form.expiryDate || null,
-          updatedAt: now,
-        });
+    if (!selectedFacility) {
+      alert("Please select a valid facility.");
+      return;
+    }
 
-        await db.syncQueue.add({
-          entity: "inventory",
-          operation: "create",
-          recordId: itemId,
-          createdAt: now,
-          synced: 0,
-        });
+    try {
+      await db.transaction(
+        "rw",
+        db.inventory,
+        db.stockMovements,
+        db.syncQueue,
+        async () => {
+          const now = new Date();
 
-        if (quantity > 0) {
-          const movementId = await db.stockMovements.add({
-            itemId,
-            facilityId: Number(form.facilityId),
-            type: "received",
+          // Create the inventory record locally.
+          const itemId = await db.inventory.add({
+            name: form.name.trim(),
+            facilityId,
+            category: form.category,
             quantity,
+            minimum,
+            expiryDate: form.expiryDate || null,
+            updatedAt: now,
+            isDemo: false,
+          });
+
+          // Queue the inventory record for synchronization.
+          await db.syncQueue.add({
+            entity: "inventory",
+            operation: "create",
+            recordId: itemId,
             createdAt: now,
             synced: 0,
           });
 
+          // Record the initial stock receipt.
+          if (quantity > 0) {
+            const movementId = await db.stockMovements.add({
+              itemId,
+              facilityId,
+              type: "received",
+              quantity,
+              createdAt: now,
+              synced: 0,
+            });
+
+            await db.syncQueue.add({
+              entity: "stockMovement",
+              operation: "create",
+              recordId: movementId,
+              createdAt: now,
+              synced: 0,
+            });
+          }
+        }
+      );
+
+      setForm({
+        name: "",
+        facilityId: String(facilities[0]?.id || "1"),
+        category: "Medication",
+        quantity: "",
+        minimum: "",
+        expiryDate: "",
+      });
+
+      setShowForm(false);
+    } catch (error) {
+      console.error("Failed to add inventory item:", error);
+      alert("Could not save the inventory item. Please try again.");
+    }
+  }
+
+  async function adjustStock(item, amount) {
+    const currentQuantity = Number(item.quantity || 0);
+    const newQuantity = Math.max(0, currentQuantity + amount);
+    const actualChange = newQuantity - currentQuantity;
+
+    if (actualChange === 0) return;
+
+    const movementType =
+      actualChange > 0 ? "received" : "issued";
+
+    try {
+      await db.transaction(
+        "rw",
+        db.inventory,
+        db.stockMovements,
+        db.syncQueue,
+        async () => {
+          const now = new Date();
+
+          // Update the local inventory quantity.
+          await db.inventory.update(item.id, {
+            quantity: newQuantity,
+            updatedAt: now,
+          });
+
+          // Queue the inventory update.
+          await db.syncQueue.add({
+            entity: "inventory",
+            operation: "update",
+            recordId: item.id,
+            createdAt: now,
+            synced: 0,
+          });
+
+          // Create a stock movement record.
+          const movementId = await db.stockMovements.add({
+            itemId: item.id,
+            facilityId: item.facilityId,
+            type: movementType,
+            quantity: Math.abs(actualChange),
+            createdAt: now,
+            synced: 0,
+          });
+
+          // Queue the stock movement.
           await db.syncQueue.add({
             entity: "stockMovement",
             operation: "create",
@@ -171,79 +280,26 @@ export default function Inventory() {
             synced: 0,
           });
         }
-      }
-    );
-
-    setForm({
-      name: "",
-      facilityId: "1",
-      category: "Medication",
-      quantity: "",
-      minimum: "",
-      expiryDate: "",
-    });
-
-    setShowForm(false);
-  }
-
-  async function adjustStock(item, amount) {
-    const newQuantity = Math.max(0, item.quantity + amount);
-    const actualChange = newQuantity - item.quantity;
-
-    if (actualChange === 0) return;
-
-    const movementType =
-      actualChange > 0 ? "received" : "issued";
-
-    await db.transaction(
-      "rw",
-      db.inventory,
-      db.stockMovements,
-      db.syncQueue,
-      async () => {
-        const now = new Date();
-
-        await db.inventory.update(item.id, {
-          quantity: newQuantity,
-          updatedAt: now,
-        });
-
-        await db.syncQueue.add({
-          entity: "inventory",
-          operation: "update",
-          recordId: item.id,
-          createdAt: now,
-          synced: 0,
-        });
-
-        const movementId = await db.stockMovements.add({
-          itemId: item.id,
-          facilityId: item.facilityId,
-          type: movementType,
-          quantity: Math.abs(actualChange),
-          createdAt: now,
-          synced: 0,
-        });
-
-        await db.syncQueue.add({
-          entity: "stockMovement",
-          operation: "create",
-          recordId: movementId,
-          createdAt: now,
-          synced: 0,
-        });
-      }
-    );
+      );
+    } catch (error) {
+      console.error("Stock adjustment failed:", error);
+      alert("Could not adjust stock. Please try again.");
+    }
   }
 
   return (
     <div className="space-y-6">
+      {/* Page heading */}
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
           <p className="text-sm text-slate-400">
             Resource management
           </p>
-          <h1 className="text-3xl font-bold">Inventory</h1>
+
+          <h1 className="text-3xl font-bold">
+            Inventory
+          </h1>
+
           <p className="mt-1 text-sm text-slate-500">
             Manage facility supplies, expiry dates and stock movements.
           </p>
@@ -253,16 +309,20 @@ export default function Inventory() {
           onClick={() => setShowForm(true)}
           className="flex items-center gap-2 rounded-xl bg-blue-600 px-4 py-3 text-sm font-semibold text-white"
         >
-          <Plus size={18} /> Add item
+          <Plus size={18} />
+          Add item
         </button>
       </div>
 
+      {/* Inventory statistics */}
       <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
         <div className="rounded-2xl border bg-white p-5">
           <Package className="text-blue-600" />
+
           <p className="mt-3 text-sm text-slate-500">
             Inventory items
           </p>
+
           <p className="mt-1 text-2xl font-bold">
             {items.length}
           </p>
@@ -270,9 +330,11 @@ export default function Inventory() {
 
         <div className="rounded-2xl border bg-white p-5">
           <ArrowDownToLine className="text-green-600" />
+
           <p className="mt-3 text-sm text-slate-500">
             Total available units
           </p>
+
           <p className="mt-1 text-2xl font-bold">
             {totalUnits.toLocaleString()}
           </p>
@@ -280,9 +342,11 @@ export default function Inventory() {
 
         <div className="rounded-2xl border bg-white p-5">
           <ArrowUpFromLine className="text-amber-600" />
+
           <p className="mt-3 text-sm text-slate-500">
             Items needing restock
           </p>
+
           <p className="mt-1 text-2xl font-bold">
             {lowStock}
           </p>
@@ -290,19 +354,25 @@ export default function Inventory() {
 
         <div className="rounded-2xl border bg-white p-5">
           <CalendarClock className="text-red-600" />
+
           <p className="mt-3 text-sm text-slate-500">
             Expired or expiring soon
           </p>
+
           <p className="mt-1 text-2xl font-bold">
             {expiryAttention}
           </p>
         </div>
       </div>
 
+      {/* Inventory table */}
       <div className="rounded-2xl border bg-white">
         <div className="flex flex-wrap items-center justify-between gap-4 border-b p-5">
           <div>
-            <h2 className="font-bold">Stock records</h2>
+            <h2 className="font-bold">
+              Stock records
+            </h2>
+
             <p className="mt-1 text-xs text-slate-400">
               Stored locally on this device
             </p>
@@ -313,6 +383,7 @@ export default function Inventory() {
               className="absolute left-3 top-3 text-slate-400"
               size={17}
             />
+
             <input
               value={search}
               onChange={(e) => setSearch(e.target.value)}
@@ -351,7 +422,7 @@ export default function Inventory() {
 
                     <td className="px-5 py-4 text-slate-500">
                       {facilities.find(
-                        (f) => f.id === item.facilityId
+                        (facility) => facility.id === item.facilityId
                       )?.name || "Unknown facility"}
                     </td>
 
@@ -440,6 +511,7 @@ export default function Inventory() {
         </div>
       </div>
 
+      {/* Add inventory modal */}
       {showForm && (
         <div className="fixed inset-0 z-50 flex items-center justify-center overflow-y-auto bg-slate-900/40 p-4">
           <form
@@ -488,7 +560,9 @@ export default function Inventory() {
                 }
                 className="w-full rounded-xl border p-3 text-sm"
               >
-                <option value="">Select facility</option>
+                <option value="">
+                  Select facility
+                </option>
 
                 {facilities.map((facility) => (
                   <option
